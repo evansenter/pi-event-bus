@@ -40,6 +40,7 @@ let currentCtx: ExtensionContext | undefined;
 let cliAvailable = false;
 
 let currentTurn: TurnActivity = freshTurn();
+const pendingArgs = new Map<string, Record<string, unknown>>();
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -268,7 +269,13 @@ export default function (pi: ExtensionAPI) {
 		currentTurn = freshTurn();
 	});
 
+	pi.on("tool_execution_start", async (event) => {
+		pendingArgs.set(event.toolCallId, event.args ?? {});
+	});
+
 	pi.on("tool_execution_end", async (event) => {
+		const args = pendingArgs.get(event.toolCallId) ?? {};
+		pendingArgs.delete(event.toolCallId);
 		currentTurn.toolCallCount++;
 
 		if (event.isError) {
@@ -279,14 +286,14 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		if (event.toolName === "write" || event.toolName === "edit") {
-			const path = event.args?.path as string | undefined;
+			const path = args.path as string | undefined;
 			if (path) {
 				currentTurn.files.push({ path, action: event.toolName as "write" | "edit" });
 			}
 		}
 
 		if (event.toolName === "bash") {
-			const command = event.args?.command as string ?? "";
+			const command = args.command as string ?? "";
 			const result = event.result as { content?: Array<{ type: string; text?: string }> } | undefined;
 			const snippet = result?.content ? extractOutputSnippet(result.content) : "";
 			currentTurn.bashCommands.push({
