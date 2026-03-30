@@ -37,6 +37,18 @@ pi install git:github.com/evansenter/pi-event-bus -l
 | `/events [--limit N]` | Show recent events |
 | `/dm <session-id> <message>` | Direct message a session |
 
+## Auto-Publish
+
+The extension automatically broadcasts events to the `repo:<name>` channel when meaningful work happens. It tracks tool calls during each agent turn and publishes only when the turn is significant:
+
+| Event Type | Trigger |
+|------------|--------|
+| `task_completed` | Edited 2+ files, or edits with passing tests/build, or 5+ tool calls with mutations |
+| `gotcha_discovered` | Test or build failure encountered during work |
+| `error_pattern` | Tool errors (edit conflicts, write failures) while editing files |
+
+Read-only turns, conversational responses, and trivial single-file edits are not published.
+
 ## Configuration
 
 | Setting | Default | Env Var |
