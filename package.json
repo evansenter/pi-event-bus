@@ -1,0 +1,10 @@
+{
+	"name": "@evansenter/pi-event-bus",
+	"version": "0.1.0",
+	"type": "module",
+	"private": true,
+	"pi": {
+		"extensions": ["./extensions/event-bus.ts"],
+		"skills": ["./skills/event-bus"]
+	}
+}
