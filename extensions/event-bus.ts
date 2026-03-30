@@ -8,7 +8,13 @@
  */
 
 import type { ExtensionAPI, ExtensionContext, ExecResult } from "@mariozechner/pi-coding-agent";
-import type { AgentMessage, ToolResultMessage } from "@mariozechner/pi-ai";
+import {
+	classifyTurn,
+	extractOutputSnippet,
+	freshTurn,
+	parseJsonFromOutput,
+	type TurnActivity,
+} from "../lib/classify.js";
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -33,34 +39,7 @@ let pollTimer: ReturnType<typeof setInterval> | undefined;
 let currentCtx: ExtensionContext | undefined;
 let cliAvailable = false;
 
-// ---------------------------------------------------------------------------
-// Turn Activity Tracking
-// ---------------------------------------------------------------------------
-
-interface FileActivity {
-	path: string;
-	action: "write" | "edit";
-}
-
-interface BashActivity {
-	command: string;
-	exitCode: number;
-	outputSnippet: string;
-	isError: boolean;
-}
-
-interface TurnActivity {
-	files: FileActivity[];
-	bashCommands: BashActivity[];
-	toolErrors: string[];
-	toolCallCount: number;
-}
-
 let currentTurn: TurnActivity = freshTurn();
-
-function freshTurn(): TurnActivity {
-	return { files: [], bashCommands: [], toolErrors: [], toolCallCount: 0 };
-}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -74,17 +53,7 @@ async function execCli(
 }
 
 function parseJson(result: ExecResult): Record<string, unknown> | undefined {
-	const text = result.stdout.trim();
-	if (!text) return undefined;
-	// The CLI sometimes outputs human-readable text before JSON.
-	// Find the first { or [ and parse from there.
-	const jsonStart = text.search(/[{[]/);
-	if (jsonStart === -1) return undefined;
-	try {
-		return JSON.parse(text.slice(jsonStart));
-	} catch {
-		return undefined;
-	}
+	return parseJsonFromOutput(result.stdout);
 }
 
 function updateStatus(connected: boolean, extra?: string) {
@@ -227,79 +196,6 @@ function stopPolling(): void {
 // ---------------------------------------------------------------------------
 // Auto-Publish Logic
 // ---------------------------------------------------------------------------
-
-function classifyTurn(turn: TurnActivity): { eventType: string; payload: string } | undefined {
-	const { files, bashCommands, toolErrors, toolCallCount } = turn;
-
-	// Skip trivial turns: read-only, conversational, or single tool call with no mutations.
-	const hasMutations = files.length > 0;
-	const hasErrors = toolErrors.length > 0;
-	const hasTestRun = bashCommands.some((b) =>
-		/\b(test|spec|jest|vitest|pytest|cargo test|go test|npm run test|npx .*(vitest|jest))\b/i.test(b.command),
-	);
-	const hasTestFailure = bashCommands.some((b) =>
-		/\b(test|spec|jest|vitest|pytest|cargo test|go test)\b/i.test(b.command) && b.isError,
-	);
-	const hasBuildOrLint = bashCommands.some((b) =>
-		/\b(build|check|lint|tsc|eslint|biome|prettier)\b/i.test(b.command),
-	);
-	const hasBuildFailure = bashCommands.some((b) =>
-		/\b(build|check|lint|tsc|eslint|biome)\b/i.test(b.command) && b.isError,
-	);
-
-	// Gotcha: test or build failure that the agent encountered.
-	if (hasTestFailure || hasBuildFailure) {
-		const failedCmds = bashCommands.filter((b) => b.isError).map((b) => truncate(b.command, 60));
-		const errorSnippets = bashCommands
-			.filter((b) => b.isError && b.outputSnippet)
-			.map((b) => truncate(b.outputSnippet, 120));
-		const parts = [`failed: ${failedCmds.join(", ")}`, ...errorSnippets];
-		if (files.length > 0) {
-			parts.push(`while editing: ${formatFiles(files)}`);
-		}
-		return { eventType: "gotcha_discovered", payload: parts.join(" | ") };
-	}
-
-	// Tool errors (e.g., edit conflicts, write failures).
-	if (hasErrors && hasMutations) {
-		return {
-			eventType: "error_pattern",
-			payload: `${toolErrors.length} tool error(s) while editing ${formatFiles(files)}: ${toolErrors.map((e) => truncate(e, 80)).join("; ")}`,
-		};
-	}
-
-	// Substantial work: multiple file mutations, or mutations + passing tests/builds.
-	if (hasMutations && (files.length >= 2 || hasTestRun || hasBuildOrLint || toolCallCount >= 5)) {
-		const parts = [`edited ${formatFiles(files)}`];
-		if (hasTestRun && !hasTestFailure) parts.push("tests passed");
-		if (hasBuildOrLint && !hasBuildFailure) parts.push("build/lint clean");
-		return { eventType: "task_completed", payload: parts.join(", ") };
-	}
-
-	// Not worth publishing.
-	return undefined;
-}
-
-function formatFiles(files: FileActivity[]): string {
-	const unique = [...new Set(files.map((f) => f.path))];
-	if (unique.length <= 3) return unique.join(", ");
-	return `${unique.slice(0, 3).join(", ")} +${unique.length - 3} more`;
-}
-
-function truncate(s: string, max: number): string {
-	const oneLine = s.replace(/\n/g, " ").trim();
-	return oneLine.length <= max ? oneLine : `${oneLine.slice(0, max - 1)}…`;
-}
-
-function extractOutputSnippet(content: Array<{ type: string; text?: string }>): string {
-	const text = content
-		.filter((c) => c.type === "text" && c.text)
-		.map((c) => c.text!)
-		.join("\n");
-	// Return last few meaningful lines (skip empty lines).
-	const lines = text.split("\n").filter((l) => l.trim().length > 0);
-	return lines.slice(-5).join("\n");
-}
 
 async function autoPublish(pi: ExtensionAPI, turn: TurnActivity): Promise<void> {
 	if (!state || !cliAvailable) return;
