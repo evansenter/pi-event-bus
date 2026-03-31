@@ -8,13 +8,6 @@
  */
 
 import type { ExtensionAPI, ExtensionContext, ExecResult } from "@mariozechner/pi-coding-agent";
-import {
-	classifyTurn,
-	extractOutputSnippet,
-	freshTurn,
-	parseJsonFromOutput,
-	type TurnActivity,
-} from "../lib/classify.js";
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -23,6 +16,34 @@ import {
 const EVENT_BUS_URL = process.env.AGENT_EVENT_BUS_URL ?? "http://127.0.0.1:8080/mcp";
 const POLL_INTERVAL_MS = Number(process.env.PI_EVENT_BUS_POLL_INTERVAL ?? "30") * 1000;
 const CLI = "agent-event-bus-cli";
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+interface FileActivity {
+	path: string;
+	action: "write" | "edit";
+}
+
+interface BashActivity {
+	command: string;
+	exitCode: number;
+	outputSnippet: string;
+	isError: boolean;
+}
+
+interface TurnActivity {
+	files: FileActivity[];
+	bashCommands: BashActivity[];
+	toolErrors: string[];
+	toolCallCount: number;
+}
+
+interface ClassifiedEvent {
+	eventType: string;
+	payload: string;
+}
 
 // ---------------------------------------------------------------------------
 // State
@@ -43,7 +64,101 @@ let currentTurn: TurnActivity = freshTurn();
 const pendingArgs = new Map<string, Record<string, unknown>>();
 
 // ---------------------------------------------------------------------------
-// Helpers
+// Pure Helpers
+// ---------------------------------------------------------------------------
+
+function freshTurn(): TurnActivity {
+	return { files: [], bashCommands: [], toolErrors: [], toolCallCount: 0 };
+}
+
+function formatFiles(files: FileActivity[]): string {
+	const unique = [...new Set(files.map((f) => f.path))];
+	if (unique.length <= 3) return unique.join(", ");
+	return `${unique.slice(0, 3).join(", ")} +${unique.length - 3} more`;
+}
+
+function truncate(s: string, max: number): string {
+	const oneLine = s.replace(/\n/g, " ").trim();
+	return oneLine.length <= max ? oneLine : `${oneLine.slice(0, max - 1)}\u2026`;
+}
+
+function extractOutputSnippet(content: Array<{ type: string; text?: string }>): string {
+	const text = content
+		.filter((c) => c.type === "text" && c.text)
+		.map((c) => c.text!)
+		.join("\n");
+	const lines = text.split("\n").filter((l) => l.trim().length > 0);
+	return lines.slice(-5).join("\n");
+}
+
+function parseJsonFromOutput(stdout: string): Record<string, unknown> | undefined {
+	const text = stdout.trim();
+	if (!text) return undefined;
+	const jsonStart = text.search(/[{[]/);
+	if (jsonStart === -1) return undefined;
+	try {
+		return JSON.parse(text.slice(jsonStart));
+	} catch {
+		return undefined;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Classification
+// ---------------------------------------------------------------------------
+
+function classifyTurn(turn: TurnActivity): ClassifiedEvent | undefined {
+	const { files, bashCommands, toolErrors, toolCallCount } = turn;
+
+	const hasMutations = files.length > 0;
+	const hasErrors = toolErrors.length > 0;
+	const hasTestRun = bashCommands.some((b) =>
+		/\b(test|spec|jest|vitest|pytest|cargo test|go test|npm run test|npx .*(vitest|jest))\b/i.test(b.command),
+	);
+	const hasTestFailure = bashCommands.some((b) =>
+		/\b(test|spec|jest|vitest|pytest|cargo test|go test)\b/i.test(b.command) && b.isError,
+	);
+	const hasBuildOrLint = bashCommands.some((b) =>
+		/\b(build|check|lint|tsc|eslint|biome|prettier)\b/i.test(b.command),
+	);
+	const hasBuildFailure = bashCommands.some((b) =>
+		/\b(build|check|lint|tsc|eslint|biome)\b/i.test(b.command) && b.isError,
+	);
+
+	// Gotcha: test or build failure.
+	if (hasTestFailure || hasBuildFailure) {
+		const failedCmds = bashCommands.filter((b) => b.isError).map((b) => truncate(b.command, 60));
+		const errorSnippets = bashCommands
+			.filter((b) => b.isError && b.outputSnippet)
+			.map((b) => truncate(b.outputSnippet, 120));
+		const parts = [`failed: ${failedCmds.join(", ")}`, ...errorSnippets];
+		if (files.length > 0) {
+			parts.push(`while editing: ${formatFiles(files)}`);
+		}
+		return { eventType: "gotcha_discovered", payload: parts.join(" | ") };
+	}
+
+	// Tool errors with file mutations.
+	if (hasErrors && hasMutations) {
+		return {
+			eventType: "error_pattern",
+			payload: `${toolErrors.length} tool error(s) while editing ${formatFiles(files)}: ${toolErrors.map((e) => truncate(e, 80)).join("; ")}`,
+		};
+	}
+
+	// Substantial work.
+	if (hasMutations && (files.length >= 2 || hasTestRun || hasBuildOrLint || toolCallCount >= 5)) {
+		const parts = [`edited ${formatFiles(files)}`];
+		if (hasTestRun && !hasTestFailure) parts.push("tests passed");
+		if (hasBuildOrLint && !hasBuildFailure) parts.push("build/lint clean");
+		return { eventType: "task_completed", payload: parts.join(", ") };
+	}
+
+	return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// CLI / Status Helpers
 // ---------------------------------------------------------------------------
 
 async function execCli(
@@ -72,11 +187,9 @@ function updateStatus(connected: boolean, extra?: string) {
 // ---------------------------------------------------------------------------
 
 async function register(pi: ExtensionAPI, ctx: ExtensionContext): Promise<boolean> {
-	// Derive a stable client_id from the Pi session file path (or a fallback).
 	const sessionFile = ctx.sessionManager.getSessionFile?.() ?? undefined;
 	const clientId = sessionFile ?? `pi-${process.pid}`;
 
-	// Derive a human-friendly name from cwd + git branch.
 	const branchResult = await pi.exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { timeout: 5_000 });
 	const branch = branchResult.code === 0 ? branchResult.stdout.trim() : undefined;
 	const dirName = ctx.cwd.split("/").pop() ?? "pi";
@@ -140,7 +253,6 @@ async function poll(pi: ExtensionAPI): Promise<void> {
 	]);
 
 	if (result.code !== 0) {
-		// Transient failure — keep trying.
 		updateStatus(false);
 		return;
 	}
@@ -148,7 +260,6 @@ async function poll(pi: ExtensionAPI): Promise<void> {
 	const data = parseJson(result);
 	if (!data) return;
 
-	// Update cursor.
 	if (typeof data.next_cursor === "string") {
 		state.cursor = data.next_cursor;
 	}
@@ -165,7 +276,6 @@ async function poll(pi: ExtensionAPI): Promise<void> {
 		const payload = evt.payload as string ?? "";
 		const channel = evt.channel as string ?? "";
 
-		// Determine notification priority.
 		const isDm = channel.startsWith("session:") && channel.includes(state.sessionId);
 		const isRepoTargeted = channel.startsWith("repo:");
 		const notifType = isDm ? "warning" as const : "info" as const;
@@ -176,13 +286,11 @@ async function poll(pi: ExtensionAPI): Promise<void> {
 		currentCtx.ui.notify(line, notifType);
 	}
 
-	// Update status with session count (fetch fresh count).
 	updateStatus(true);
 }
 
 function startPolling(pi: ExtensionAPI): void {
 	stopPolling();
-	// Do an initial poll immediately.
 	poll(pi);
 	pollTimer = setInterval(() => poll(pi), POLL_INTERVAL_MS);
 }
@@ -195,7 +303,7 @@ function stopPolling(): void {
 }
 
 // ---------------------------------------------------------------------------
-// Auto-Publish Logic
+// Auto-Publish
 // ---------------------------------------------------------------------------
 
 async function autoPublish(pi: ExtensionAPI, turn: TurnActivity): Promise<void> {
@@ -204,7 +312,6 @@ async function autoPublish(pi: ExtensionAPI, turn: TurnActivity): Promise<void> 
 	const classified = classifyTurn(turn);
 	if (!classified) return;
 
-	// Publish to repo channel so only sessions on the same repo see it.
 	await execCli(pi, [
 		"publish",
 		"--type", classified.eventType,
@@ -226,7 +333,6 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		currentCtx = ctx;
 
-		// Check CLI availability.
 		const check = await pi.exec("which", [CLI], { timeout: 5_000 });
 		cliAvailable = check.code === 0;
 
@@ -250,7 +356,6 @@ export default function (pi: ExtensionAPI) {
 		currentCtx = undefined;
 	});
 
-	// Re-register on session switch (new/resume).
 	pi.on("session_switch", async (_event, ctx) => {
 		stopPolling();
 		currentCtx = ctx;
@@ -326,7 +431,6 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 
-			// Parse optional --channel flag.
 			let channel = "all";
 			let message = args.trim();
 			const channelMatch = message.match(/^--channel\s+(\S+)\s+([\s\S]+)$/);
